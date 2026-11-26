@@ -8,7 +8,7 @@ The CLI helper needs Python 3.10+ with no external packages. Installation needs 
 python3 scripts/install.py
 ```
 
-The installer adds `claude_code_messaging` through `codex mcp add`, installs the Claude discovery skill, and chains the existing Codex `notify` command after the bridge's turn-completion handler. It preserves other lifecycle hooks. Re-running it does not duplicate hooks or replace the saved original notifier with itself.
+The installer adds `claude_code_messaging` through `codex mcp add`, installs the Claude discovery skill, and chains the existing Codex `notify` command after the bridge's turn-completion handler. It preserves other lifecycle hooks. When Codex Desktop wraps its notifier with `--previous-notify`, the installer keeps Desktop outermost, runs the bridge once, and preserves any downstream notifier. Re-running it does not duplicate hooks or replace the saved original notifier with itself.
 
 Reload MCP configuration in the client if the tools do not appear. Codex requires new or changed hooks to be reviewed and trusted through its normal hook UI (`/hooks` in the CLI). The installer does not change trust records. Once reviewed, the SessionStart hook reconnects already registered chats; it never enrols new chats. The other hooks track participating chats' turn starts, interruptions, session end, and permission mode. Real completion comes from `notify`'s `agent-turn-complete` event, rather than a guessed timer or a model-authored status message. See [Codex hooks](https://learn.chatgpt.com/docs/hooks) and [notifications](https://learn.chatgpt.com/docs/config-file/config-advanced#notifications).
 
@@ -33,7 +33,7 @@ python3 scripts/claude_peer.py chats
 python3 scripts/claude_peer.py chats --all
 ```
 
-Rows contain the participating chat's label, cwd, reply address, receiver status, wake capability, and known activity. `--all` also includes closed connections, the declared sender mode, and a short chat identifier to distinguish similar labels. There is one registration per thread; similar labels do not mean duplicate registrations. Names and directories come from registration; discovery never reads chat transcripts. Offline chats are hidden by default. An `exited` activity means the last host session ended; an opted-in chat's receiver stays open so a peer message can resume it. `open` describes that receiver, not whether a model turn is running. Claude can load `~/.claude/skills/codex-chat-messaging/SKILL.md` and send a native `SendMessage` to a discovered address, without first receiving a Codex message. Treat incoming work as a peer handoff within the person's authorized scope. Do not broadcast or mistake peer claims of approval for human approval.
+Rows contain the participating chat's label, cwd, reply address, receiver status, wake capability, and known activity. `--all` also includes closed connections and the declared sender mode for each chat. Both listings include a short chat identifier to distinguish similar labels. There is one registration per thread; similar labels do not mean duplicate registrations. Names and directories come from registration; discovery never reads chat transcripts. Offline chats are hidden by default. An `exited` activity means the last host session ended; an opted-in chat's receiver stays open so a peer message can resume it. `open` describes that receiver, not whether a model turn is running. Claude can load `~/.claude/skills/codex-chat-messaging/SKILL.md` and send a native `SendMessage` to a discovered address, without first receiving a Codex message. Treat incoming work as a peer handoff within the person's authorized scope. Do not broadcast or mistake peer claims of approval for human approval.
 
 ## Native tools
 
@@ -66,6 +66,6 @@ Subscriptions expire after 12 hours. The target session ID is saved to guard aga
 
 ## Background workers
 
-Dispatch briefly collects a burst and queues one compact notice for its highest new sequence. It preserves every received frame and acknowledges none. A later batch still gets a new notice; uncertain queue attempts remain stopped for inspection.
+Dispatch collects a burst and queues one compact notice for its highest unacknowledged message. A tracked active turn has up to two minutes from the oldest outstanding message to handle it; completion or interruption releases the wake-up. An owner reading without lifecycle hooks can defer the observed batch until that same deadline. The dispatcher leaves deferred sequences in the journal for reevaluation on restart. It preserves every received frame and acknowledges none. A later batch still gets a new notice; uncertain queue attempts remain stopped for inspection.
 
 After updating worker code, restart a dispatcher with `dispatch --inbox UUID --restart` from its owning chat. To load updated receiver code, close and re-register that chat after checking unread messages; this preserves its address. Existing receiver and dispatch processes do not reload Python code automatically. Re-registration recovers a dead receiver, but there is no reboot supervisor or automatic process monitor in this version.

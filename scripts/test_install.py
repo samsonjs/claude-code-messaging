@@ -12,6 +12,53 @@ SCRIPT = Path(__file__).with_name('install.py')
 
 
 class InstallTests(unittest.TestCase):
+    def test_desktop_wraps_bridge_without_forwarding_back_into_desktop(self):
+        from unittest.mock import patch
+        import install
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            codex = base / 'codex'
+            codex.mkdir()
+            data = base / 'data'
+            data.mkdir()
+            bridge = [sys.executable, str(SCRIPT.with_name('claude_peer.py')), 'notify']
+            desktop = ['/app/SkyComputerUseClient', 'turn-ended']
+            wrapped = [*desktop, '--previous-notify', json.dumps(bridge)]
+            config = codex / 'config.toml'
+            config.write_text('notify = ' + json.dumps(wrapped))
+            forward = data / 'notify-forward.json'
+            forward.write_text(json.dumps(desktop))
+            with patch.object(install.peer, 'OUTPUT', data), patch.object(install.subprocess, 'run'):
+                for _ in range(2):
+                    install.install(codex, base / 'claude')
+                    self.assertEqual(tomllib.loads(config.read_text())['notify'], wrapped)
+                    self.assertEqual(json.loads(forward.read_text()), [])
+
+    def test_repair_preserves_terminal_notifier_and_refreshes_nested_python(self):
+        import install
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory)
+            config = data / 'config.toml'
+            bridge = ['/previous/python', str(SCRIPT.with_name('claude_peer.py')), 'notify']
+            desktop = ['/app/SkyComputerUseClient', 'turn-ended']
+            forwarded = data / 'notify-forward.json'
+            foreign = ['/bin/other-notifier', 'with space']
+            with patch.object(install.peer, 'OUTPUT', data):
+                for old, saved, expected in [
+                    (desktop + ['--previous-notify', json.dumps(bridge)], foreign, foreign),
+                    (bridge, desktop + ['--previous-notify', json.dumps(bridge)], []),
+                    (desktop + ['--previous-notify', json.dumps(foreign)], [], foreign),
+                ]:
+                    source = 'notify = ' + json.dumps(old)
+                    config.write_text(source)
+                    forwarded.write_text(json.dumps(saved))
+                    install.install_notifier(config, source, old)
+                    wrapper = tomllib.loads(config.read_text())['notify']
+                    self.assertEqual(wrapper[:3], desktop + ['--previous-notify'])
+                    self.assertEqual(json.loads(wrapper[3]), [sys.executable, *bridge[1:]])
+                    self.assertEqual(json.loads(forwarded.read_text()), expected)
+
     def test_install_preserves_notifier_and_existing_hooks_and_is_repeatable(self):
         with tempfile.TemporaryDirectory(dir=Path.home() / '.claude-scratchpad') as directory:
             base = Path(directory)

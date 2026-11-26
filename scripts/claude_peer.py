@@ -4,6 +4,7 @@ import argparse
 import datetime
 import fcntl
 import hashlib
+import html
 import json
 import math
 import os
@@ -206,7 +207,6 @@ def register_chat(name=None, cwd=None, no_dispatch=None, sender_mode=None, owner
         record['dispatch_enabled'] = dispatch_enabled
         record['participating'] = True
         write_json(path, record)
-        set_activity(owner, 'busy')
         state = start_inbox(True, inbox=record['inbox'], owner=owner)
         if dispatch_enabled:
             start_dispatch(state['inbox'], caller=owner)
@@ -224,14 +224,13 @@ def discover_chats(include_closed=False):
         if opened or include_closed:
             activity = activity_state(record['owner_thread'])
             row = {
-                'name': record['name'], 'cwd': record['cwd'],
+                'name': record['name'], 'cwd': record['cwd'], 'chat_id': record['owner_thread'][-12:],
                 'reply_address': state.get('reply_address'), 'open': opened,
                 'receiver_wakes_agent': dispatch_details(state['inbox'])['receiver_wakes_agent'],
                 'activity': activity.get('state', 'unknown'),
             }
             if include_closed:
-                row.update(chat_id=record['owner_thread'][-12:],
-                           sender_mode=record.get('sender_mode', 'unknown'))
+                row['sender_mode'] = record.get('sender_mode', 'unknown')
             yield row
 
 
@@ -265,12 +264,6 @@ def set_activity(owner, state, turn_id=None, detail=None, tracked=False):
                 record['completed_turns'] = [*completed, turn_id][-128:]
         write_json(path, record)
         return record
-
-
-def mark_active(state):
-    owner = state.get('owner_thread')
-    if owner and owner == os.environ.get('CODEX_THREAD_ID'):
-        set_activity(owner, 'busy')
 
 
 def idle_subscriptions(inbox, frame=None):
@@ -395,8 +388,9 @@ def notify(payload):
         path = OUTPUT / 'notify-forward.json'
         if path.exists():
             command = json.loads(path.read_text())
-            if command:
+            if command and not os.environ.get('CLAUDE_PEER_NOTIFY_FORWARDED'):
                 subprocess.run([*command, payload], timeout=10, check=False,
+                               env={**os.environ, 'CLAUDE_PEER_NOTIFY_FORWARDED': '1'},
                                stdout=subprocess.DEVNULL)
 
 
@@ -479,6 +473,29 @@ def dispatch_prompt(row):
     )
 
 
+# A crashed client may never publish a completion. In that case wake it once
+# the oldest outstanding reply has had this long to be handled.
+FOREGROUND_GRACE_SECONDS = 120
+
+
+def foreground_is_handling(inbox, owner, eligible):
+    oldest = datetime.datetime.fromisoformat(eligible[0]['at']).timestamp()
+    if time.time() - oldest >= FOREGROUND_GRACE_SECONDS:
+        return False
+    activity = activity_state(owner)
+    if activity['state'] == 'busy' and activity.get('tracked') and activity.get('turn_id'):
+        return True
+    # CLI clients can read replies without lifecycle hooks. Give a reader
+    # that actually collected this batch the same bounded handling window.
+    observed = inbox_directory(inbox) / 'foreground.json'
+    if not observed.exists():
+        return False
+    span = json.loads(observed.read_text())
+    changed = activity.get('updated_at')
+    return ((not changed or span['at'] >= datetime.datetime.fromisoformat(changed).timestamp()) and
+            span['first'] <= eligible[0]['seq'] and span['through'] >= eligible[-1]['seq'])
+
+
 def dispatch_loop(inbox):
     directory = inbox_directory(inbox)
     path = directory / 'dispatch.json'
@@ -508,6 +525,8 @@ def dispatch_loop(inbox):
                             key not in state['keys'] and key not in keys):
                         eligible.append(row)
                         keys.append(key)
+                if eligible and foreground_is_handling(inbox, state['owner_thread'], eligible):
+                    continue
                 if eligible:
                     state['pending'] = {'seq': rows[-1]['seq'], 'key': keys[-1], 'keys': keys,
                                         'first_seq': eligible[0]['seq'], 'at': now()}
@@ -644,9 +663,7 @@ def serve(inbox):
                         sequence += 1
                         append(log, {'at': now(), 'event': 'received', 'inbox': inbox,
                                      'seq': sequence, 'frame': frame})
-                        if frame.get('type') == 'user' and state.get('owner_thread'):
-                            set_activity(state['owner_thread'], 'busy')
-                        elif (frame.get('type') == 'control' and
+                        if (frame.get('type') == 'control' and
                               frame.get('action') == 'notify_when_idle'):
                             try:
                                 idle_subscriptions(inbox, frame)
@@ -694,7 +711,6 @@ def acknowledged_cursor(inbox):
 
 def acknowledge(inbox, through):
     directory = inbox_directory(inbox)
-    mark_active(inbox_state(inbox))
     with (directory / 'acknowledged.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         previous = acknowledged_cursor(inbox)
@@ -706,6 +722,12 @@ def acknowledge(inbox, through):
         write_json(directory / 'acknowledged.json', {'cursor': cursor, 'at': now()})
     emit({'event': 'acknowledged', 'inbox': inbox, 'cursor': cursor})
     return 0
+
+
+def foreground_read(inbox, first, through):
+    owner = inbox_state(inbox).get('owner_thread')
+    if owner and owner == os.environ.get('CODEX_THREAD_ID'):
+        write_json(inbox_directory(inbox) / 'foreground.json', {'first': first, 'through': through, 'at': time.time()})
 
 
 def wait_messages(inbox, after, seconds):
@@ -751,12 +773,14 @@ def send(args):
         append(log, entry)
         emit(entry)
 
-    body = text.replace('</cross-session-message', '<\\/cross-session-message')
+    body = text.replace('<cross-session-message', '&lt;cross-session-message').replace('</cross-session-message', '<\\/cross-session-message')
     chat = chat_record(state['owner_thread']) if state.get('owner_thread') else None
     mode = (chat or {}).get('sender_mode')
     mode_attribute = f' from-mode="{mode}"' if mode in {'prompting', 'bypass'} else ''
+    name = html.escape(' '.join(chat['name'].splitlines()), quote=True) if chat else 'Codex'
+    chat_attribute = f' from-chat="{chat["owner_thread"][-12:]}"' if chat else ''
     content = (
-        f'<cross-session-message from="{address}" from-name="Codex"{mode_attribute}>\n'
+        f'<cross-session-message from="{address}" from-name="{name}"{chat_attribute}{mode_attribute}>\n'
         f'{body}\n</cross-session-message>'
     )
     frame = {
@@ -789,6 +813,8 @@ def send(args):
         rows = wait_messages(inbox, cursor, max(0, deadline - time.monotonic()))
         for row in rows:
             cursor = row['seq']
+            if row['frame'].get('type') == 'user':
+                foreground_read(inbox, rows[0]['seq'], cursor)
             record(row)
             incoming = row['frame']
             if incoming.get('from') != 'uds:' + str(path):
@@ -809,6 +835,9 @@ def read(args):
     inbox_state(args.inbox)
     after = acknowledged_cursor(args.inbox) if args.unread else (args.after or 0)
     rows = wait_messages(args.inbox, after, args.wait)
+    replies = [row['seq'] for row in rows if row['frame'].get('type') == 'user']
+    if args.unread and replies:
+        foreground_read(args.inbox, replies[0], replies[-1])
     for row in rows:
         emit(row)
     state = inbox_state(args.inbox)

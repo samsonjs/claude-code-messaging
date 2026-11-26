@@ -215,6 +215,54 @@ class ReplyLifetimeTests(unittest.TestCase):
         self.assertNotIn('from_mode', frame)
         self.assertNotIn('from-mode=', frame['message']['content'])
 
+    def test_registered_identity_is_escaped_and_routable(self):
+        self.enable_queue_fixture()
+        self.cli('register', '--name', 'Build "A&B"')
+        process, frame, _ = self.start_send(wait='0')
+        process.communicate(timeout=5)
+        self.assertIn('from-name="Build &quot;A&amp;B&quot;"', frame['message']['content'])
+        self.assertIn(f'from-chat="{self.owner_thread[-12:]}"', frame['message']['content'])
+        self.assertIn(f'from="{frame["from"]}"', frame['message']['content'])
+
+    def test_active_reader_handles_reply_without_next_turn_wakeup(self):
+        self.enable_queue_fixture()
+        process, frame, sent = self.start_send(wait='0')
+        process.communicate(timeout=5)
+        turn = str(uuid.uuid4())
+        self.cli('hook', input=json.dumps({'hook_event_name': 'UserPromptSubmit',
+                 'session_id': self.owner_thread, 'turn_id': turn}))
+        self.reply(frame['from'], 'Foreground reply')
+        self.assertEqual(self.read_messages(sent['inbox'])[0]['seq'], 1)
+        # Leave time for the detached worker to observe the still unacknowledged reply.
+        time.sleep(0.6)
+        self.cli('ack', '--inbox', sent['inbox'], '--through', '1')
+        self.reply(frame['from'], 'Unhandled reply')
+        self.cli('notify', json.dumps({'type': 'agent-turn-complete',
+                 'thread-id': self.owner_thread, 'turn-id': turn}))
+        queued = self.queued()
+        self.assertIn(f"{sent['inbox']}:2", queued[0][-1])
+        self.assertEqual(len(queued), 1)
+
+    def test_untracked_read_defers_only_its_batch_and_expires(self):
+        import claude_peer as peer
+        from unittest.mock import patch
+        self.enable_queue_fixture()
+        registered = json.loads(self.cli('register', '--no-dispatch').stdout)
+        inbox = registered['inbox']
+        self.cli('notify', json.dumps({'type': 'agent-turn-complete',
+                 'thread-id': self.owner_thread, 'turn-id': 'previous-turn'}))
+        self.reply(registered['reply_address'], 'Read without hooks')
+        read = self.cli('read', '--inbox', inbox, '--unread', '--wait', '1')
+        self.assertEqual(json.loads(read.stdout.splitlines()[0])['seq'], 1)
+        with patch.object(peer, 'OUTPUT', self.base / 'data'):
+            rows = peer.messages(inbox, 0)
+            self.assertTrue(peer.foreground_is_handling(inbox, self.owner_thread, rows))
+            with patch.object(peer, 'FOREGROUND_GRACE_SECONDS', 0):
+                self.assertFalse(peer.foreground_is_handling(inbox, self.owner_thread, rows))
+        self.reply(registered['reply_address'], 'Unseen second reply')
+        self.cli('dispatch', '--inbox', inbox)
+        self.assertIn(f'{inbox}:2', self.queued()[0][-1])
+
     def test_dispatch_batches_saved_burst_without_consuming_replies(self):
         self.enable_queue_fixture()
         process, frame, sent = self.start_send(wait='0', no_dispatch=True)
